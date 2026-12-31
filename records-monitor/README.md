@@ -7,7 +7,7 @@ Autonomous public records request (CPRA/FOIA) management system running on OpenC
 Every 4 hours, the NR Document Watcher cron:
 
 1. Polls your NextRequest portal for new documents on tracked requests
-2. Downloads any new PDFs to `/tmp/`
+2. Downloads any new documents to `/root/records-downloads/<prr_id>/<doc_id>/`; a failed download is retried on the next run
 3. Uploads them to Google Drive (via Composio OAuth — no token expiration)
 4. Sends a Telegram notification with a Drive link
 5. Writes `/tmp/nr-new-docs.json` with structured metadata

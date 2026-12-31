@@ -4,7 +4,9 @@ Records Request Orchestrator — fully autonomous pipeline.
 
 For each active PRR:
   1. Poll NextRequest API for new documents
-  2. Download new docs to /root/records-downloads/<prr_id>/
+  2. Download new docs to /root/records-downloads/<prr_id>/<doc_id>/
+     (a doc is marked seen only after its download succeeds, so a failed
+     download is retried on the next run)
   3. Upload to Google Drive (dept folder → PRR subfolder)
   4. Update beads notes
   5. Send Telegram summary if anything new arrived or action needed
@@ -16,6 +18,8 @@ import os
 import re
 import sys
 import time
+import shutil
+import tempfile
 import subprocess
 import urllib.request
 import urllib.parse
@@ -182,23 +186,52 @@ def fetch_documents(prr_id, cookie):
 
 
 def download_doc(doc_id, filename, cookie, dest_dir):
-    os.makedirs(dest_dir, exist_ok=True)
-    safe = "".join(c if c.isalnum() or c in "._- " else "_" for c in filename).strip() or f"doc_{doc_id}"
-    dest = os.path.join(dest_dir, safe)
-    if os.path.exists(dest) and os.path.getsize(dest) > 0:
-        return True, dest
-    url = f"{NR_BASE}/request_documents/{doc_id}/download"
-    req = urllib.request.Request(url)
-    req.add_header("Cookie", f"_nextrequest_session={cookie}")
-    req.add_header("User-Agent", "Mozilla/5.0 records-monitor/2.0")
+    """Download one NextRequest document. Returns (True, path) or (False, error).
+
+    Each doc id gets its own subfolder, dest_dir/<doc_id>/<filename>, so two
+    docs that share a filename never share or overwrite one file, in this run
+    or a later one. The body goes to a temporary file first and is moved into
+    place only after it is complete, so a file at the final path is always a
+    full download and a timeout or cut-off leaves nothing that looks finished.
+    """
+    doc_dir = os.path.join(dest_dir, str(doc_id))
+    safe = "".join(c if c.isalnum() or c in "._- " else "_" for c in filename).strip()
+    if not safe or safe in (".", ".."):
+        safe = f"doc_{doc_id}"
+    dest = os.path.join(doc_dir, safe)
+    tmp = None
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read()
-        with open(dest, "wb") as f:
-            f.write(data)
+        os.makedirs(doc_dir, exist_ok=True)
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            # Only this function writes here, and only by an atomic rename of
+            # a complete download, so this is this doc's own finished file.
+            return True, dest
+        url = f"{NR_BASE}/request_documents/{doc_id}/download"
+        req = urllib.request.Request(url)
+        req.add_header("Cookie", f"_nextrequest_session={cookie}")
+        req.add_header("User-Agent", "Mozilla/5.0 records-monitor/2.0")
+        fd, tmp = tempfile.mkstemp(prefix=".partial-", dir=doc_dir)
+        with os.fdopen(fd, "wb") as f, urllib.request.urlopen(req, timeout=60) as resp:
+            expected = resp.headers.get("Content-Length") if resp.headers else None
+            shutil.copyfileobj(resp, f)
+            f.flush()
+            os.fsync(f.fileno())
+            written = f.tell()
+        if written == 0:
+            raise IOError("empty response")
+        if expected is not None and expected.isdigit() and written != int(expected):
+            raise IOError(f"incomplete download: got {written} of {expected} bytes")
+        os.replace(tmp, dest)
+        tmp = None
         return True, dest
     except Exception as e:
-        return False, str(e)
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError as e:
+                log(f"  Could not remove partial file {tmp}: {e}")
 
 
 # ─── Telegram ─────────────────────────────────────────────────────────────────
@@ -310,16 +343,22 @@ def main():
                 "error": None if ok else path_or_err,
             }
             all_new_docs.append(entry)
-            newly_seen.append(doc_id)
-            log(f"  New doc: {filename} (id={doc_id}, uploaded={drive_url is not None})")
+            if ok:
+                newly_seen.append(doc_id)
+                log(f"  New doc: {filename} (id={doc_id}, uploaded={drive_url is not None})")
+            else:
+                # Not marked seen, so the next run tries this doc again and it
+                # stays in the summary until it downloads.
+                log(f"  Download FAILED: {filename} (id={doc_id}): {path_or_err} — will retry next run")
 
-        seen[pid] = list(seen_ids | set(newly_seen))
+        seen[pid] = sorted(seen_ids | set(newly_seen))
 
     # Persist updated seen state
     with open(SEEN_DOCS, "w") as f:
         json.dump(seen, f, indent=2)
 
-    log(f"Done. New docs: {len(all_new_docs)}, Errors: {len(errors)}")
+    failed = sum(1 for d in all_new_docs if not d["downloaded"])
+    log(f"Done. New docs: {len(all_new_docs)}, Download failures: {failed}, Errors: {len(errors)}")
 
     # Write JSON summary for analysis cron
     with open(NR_NEW_DOCS, "w") as f:
@@ -345,6 +384,9 @@ def main():
         lines.append(f"<b>{pid}</b> ({dept}) — {len(docs)} doc{'s' if len(docs)!=1 else ''}")
         lines.append(f"  📁 {short_subj}")
         lines.append(f"  ✅ {uploaded}/{len(docs)} uploaded to Drive")
+        failed_here = sum(1 for d in docs if not d["downloaded"])
+        if failed_here:
+            lines.append(f"  ❌ {failed_here} failed to download, will retry next run")
         for d in docs[:5]:  # show first 5 filenames
             icon = "✅" if d["downloaded"] else "❌"
             lines.append(f"  {icon} {d['filename'][:55]}")
