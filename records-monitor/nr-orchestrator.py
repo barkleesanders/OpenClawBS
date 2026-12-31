@@ -230,8 +230,8 @@ def download_doc(doc_id, filename, cookie, dest_dir):
         if tmp is not None:
             try:
                 os.remove(tmp)
-            except OSError:
-                pass
+            except OSError as e:
+                log(f"  Could not remove partial file {tmp}: {e}")
 
 
 # ─── Telegram ─────────────────────────────────────────────────────────────────
